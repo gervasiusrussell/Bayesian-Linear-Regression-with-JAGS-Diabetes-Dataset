@@ -1,0 +1,250 @@
+---
+title: "LATIHAN_LINREG"
+author: "russell"
+date: "2025-01-22"
+output: html_document
+---
+
+```{r}
+library(rjags)
+library(tidyverse)
+set.seed(123)
+df <- read.csv('diabetes.csv')
+df
+```
+```{r}
+summary(df)
+```
+
+```{r}
+str(df)
+```
+
+```{r}
+colSums(is.na(df))
+```
+```{r}
+df = select(df, -Outcome)
+df
+```
+```{r}
+# Preparing Data
+Y <- as.vector(scale(df$Glucose))  # Extract Glucose as a vector
+X <- scale((subset(df, select = -Glucose)))  # Scale predictors
+N <- nrow(X)  # Number of observations
+col <- ncol(X)  # Number of predictors
+
+# Data list for JAGS
+data <- list(
+  X = as.matrix(X),  # Match the name in the JAGS model
+  Y = Y,  # Match the name in the JAGS model
+  N = N,
+  col = col
+)
+
+# JAGS Model String
+model_string_linreg <- "
+  model {
+    # Likelihood
+    for (i in 1:N) {
+      Y[i] ~ dnorm(alpha + inprod(X[i,], beta[]), tau)
+      like[i] <- log(dnorm(Y[i], alpha + inprod(X[i,], beta[]), tau)) #WAIC Computation
+    }
+    
+    # Priors
+    for (j in 1:col) {
+      beta[j] ~ dnorm(0, 0.001)
+    }
+    alpha ~ dnorm(0, 0.001)
+    tau ~ dgamma(0.1, 0.1)
+  }
+"
+
+
+# Parameters to monitor
+params <- c("beta", 
+            "alpha", 
+            "tau", 'like')
+
+# Run JAGS Model
+model <- jags.model(textConnection(model_string_linreg), data = data, n.adapt = 1000, n.chains = 2)
+
+# Burn-in
+update(model, 1000)
+
+# Sampling
+samples <- coda.samples(model, variable.names = params, n.iter = 1000)
+
+# Output Results
+p <- ncol(X)+1
+summary(samples[,1:p])
+par(mar=c(2,2,2,2))
+plot(samples[,1:p])
+```
+
+
+```{r}
+# Geweke Diagnostic
+geweke.diag(samples[[1]][, 1:p])
+print(geweke_results)
+
+# Gelman-Rubin Diagnostic
+gelman_results <- gelman.diag(samples[,1:p])
+print('GELMAN RUBIN')
+print(gelman_results)
+
+```
+
+```{r}
+effectiveSize(samples[,1:p])
+```
+```{r}
+str(samples)
+```
+
+```{r}
+library(coda)
+# Compute DIC
+dic.samples(model, n.iter = 1000) 
+# Extract log-likelihood samples
+like_samples <- abs(as.matrix(samples)[, grep("like", colnames(as.matrix(samples)))])
+# Compute the mean log-likelihood (fbar)
+fbar <- colMeans(like_samples)
+# Compute the variance of log-likelihood (Pw)
+Pw <- sum(apply(like_samples, 2, var))
+# Compute WAIC
+WAIC <- -2 * sum(log(fbar)) + 2 * Pw
+# Print WAIC
+cat("WAIC:", WAIC, "\n")
+```
+```{r}
+# Posterior Predictive Check Function
+posterior_predictive_check <- function(samples, data) {
+  # Extract posterior samples
+  alpha <- samples[, "alpha"]
+  beta <- as.matrix(samples[, grep("^beta", colnames(samples))])
+  tau <- samples[, "tau"]
+  
+  # Verify samples are numeric
+  if (!is.numeric(alpha) || !is.numeric(tau) || !is.matrix(beta)) {
+    stop("Posterior samples (alpha, beta, tau) are not correctly extracted or numeric.")
+  }
+  
+  # Generate predictions
+  N <- data$N
+  X <- data$X
+  n_samples <- length(alpha)  # Number of posterior samples
+  Y_pred <- matrix(NA, nrow = n_samples, ncol = N)
+  
+  for (i in 1:n_samples) {
+    mu <- alpha[i] + X %*% beta[i, ]
+    Y_pred[i, ] <- rnorm(N, mean = mu, sd = 1 / sqrt(tau[i]))
+  }
+  
+  # Compute d_obs
+  mu_obs <- colMeans(Y_pred)  # Posterior predictive mean
+  d_obs <- sum((data$Y - mu_obs)^2)
+  
+  # Compute d_rep for each sample
+  d_rep <- apply(Y_pred, 1, function(y_rep) sum((y_rep - mu_obs)^2))
+  
+  # Compute posterior predictive p-value
+  p_ppc <- mean(d_rep > d_obs)
+  
+  return(list(d_obs = d_obs, d_rep = d_rep, p_ppc = p_ppc, Y_pred = Y_pred))
+}
+
+# Convert samples to matrix
+samples_matrix <- as.matrix(samples)
+
+# Perform PPC
+ppc_results <- posterior_predictive_check(samples_matrix, data)
+
+# Visualization: Compare d_obs and d_rep
+par(mfrow = c(1, 1))
+hist(ppc_results$d_rep, breaks = 20, main = "Distribution of d_rep", xlab = "d_rep", col = "lightblue", probability = TRUE)
+abline(v = ppc_results$d_obs, col = "red", lwd = 2, lty = 2)  # Add d_obs line
+
+# Output posterior predictive p-value
+cat("Posterior Predictive p-value:", ppc_results$p_ppc, "\n")
+
+
+```
+
+
+```{r}
+# Generalized PPC Function for Multiple Regression Models
+posterior_predictive_check <- function(samples, data, model_type = "linear") {
+  # Extract posterior samples
+  alpha <- samples[, "alpha"]
+  beta <- as.matrix(samples[, grep("^beta", colnames(samples))])
+  tau <- samples[, "tau"]
+  
+  # Initialize variables for posterior predictive checks
+  N <- data$N
+  X <- data$X
+  Y <- data$Y
+  n_samples <- length(alpha)
+  Y_pred <- matrix(NA, nrow = n_samples, ncol = N)
+  
+  # Generate posterior predictions based on model type
+  for (i in 1:n_samples) {
+    mu <- alpha[i] + X %*% beta[i, ]
+    
+    if (model_type == "linear") {
+      # Normal distribution for linear regression
+      Y_pred[i, ] <- rnorm(N, mean = mu, sd = 1 / sqrt(tau[i]))
+    } else if (model_type == "logistic") {
+      # Logistic regression: Bernoulli distribution
+      prob <- 1 / (1 + exp(-mu))
+      Y_pred[i, ] <- rbinom(N, 1, prob)
+    } else if (model_type == "poisson") {
+      # Poisson regression: Poisson distribution
+      lambda <- exp(mu)  # Exponentiated to ensure positivity
+      Y_pred[i, ] <- rpois(N, lambda)
+    } else if (model_type == "beta") {
+      # Beta regression: Beta distribution (assumed to be scaled between 0 and 1)
+      shape1 <- 1 / (1 + exp(-mu))
+      shape2 <- 1 / (1 + exp(mu))
+      Y_pred[i, ] <- rbeta(N, shape1, shape2)
+    }
+  }
+  
+  # Compute discrepancy measure (RSS or other)
+  d_obs <- sum((Y - colMeans(Y_pred))^2)  # Example for RSS (can modify for others)
+  
+  # Compute d_rep (replicated discrepancy for each posterior sample)
+  d_rep <- apply(Y_pred, 1, function(y_rep) sum((y_rep - colMeans(Y_pred))^2))
+  
+  # Compute Posterior Predictive p-value
+  p_ppc <- mean(d_rep > d_obs)
+  
+  # Return results
+  return(list(d_obs = d_obs, d_rep = d_rep, p_ppc = p_ppc, Y_pred = Y_pred))
+}
+
+# Example Usage
+# Assuming you have your samples and data prepared for the specific model
+samples_matrix <- as.matrix(samples)  # Posterior samples
+
+# For linear regression
+ppc_results_linear <- posterior_predictive_check(samples_matrix, data, model_type = "linear")
+
+# For logistic regression
+ppc_results_logistic <- posterior_predictive_check(samples_matrix, data, model_type = "logistic")
+
+# For Poisson regression
+ppc_results_poisson <- posterior_predictive_check(samples_matrix, data, model_type = "poisson")
+
+# For Beta regression
+ppc_results_beta <- posterior_predictive_check(samples_matrix, data, model_type = "beta")
+
+# Visualization for Linear PPC as an example
+# tinggal ganti bwh ni
+hist(ppc_results_linear$d_rep, breaks = 20, main = "Distribution of d_rep", xlab = "d_rep", col = "lightblue", probability = TRUE)
+abline(v = ppc_results_linear$d_obs, col = "red", lwd = 2, lty = 2)  # Add d_obs line
+
+cat("Posterior Predictive p-value :", ppc_results_linear$p_ppc, "\n")
+
+```
+
